@@ -1,0 +1,139 @@
+name: "Destroy FortiAIGate"
+run-name: "Destroy ${{ inputs.name }} on ${{ inputs.cloud }}"
+
+# Destroys a deployment made by a Deploy FortiAIGate workflow, with the
+# variables it was deployed with (fortiaigate/<cloud>/<name>/terraform.tfvars.json
+# next to its state). The TTL Reaper starts this workflow for every deployment
+# whose TTL has run out. A deployment with no record is reported, not an error.
+
+on:
+  workflow_dispatch:
+    inputs:
+      cloud:
+        description: "Cloud of the deployment"
+        type: choice
+        options: [aws, azure, gcp]
+        required: true
+      name:
+        description: "Deployment name, as given to the deploy"
+        type: string
+        required: true
+      confirm:
+        description: "Type DESTROY to confirm"
+        type: string
+        required: true
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  destroy:
+    name: ${{ inputs.cloud }} / ${{ inputs.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment:
+      name: ${{ inputs.cloud }}
+      deployment: false
+    concurrency:
+      group: faig-${{ inputs.cloud }}-${{ inputs.name }}
+      cancel-in-progress: false
+    env:
+      CLOUD: ${{ inputs.cloud }}
+      NAME: ${{ inputs.name }}
+      CONFIRM: ${{ inputs.confirm }}
+      CHART_SOURCE: ${{ secrets.CHART_SOURCE || vars.CHART_SOURCE }}
+      CHART_DIR: ${{ github.workspace }}/.chart
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      TF_STATE_REGION: ${{ vars.TF_STATE_REGION }}
+      TF_STATE_RESOURCE_GROUP: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+      TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+      TF_STATE_CONTAINER: ${{ vars.TF_STATE_CONTAINER }}
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      ARM_USE_OIDC: "true"
+
+    steps:
+      - name: Check inputs
+        run: |
+          [[ "$CONFIRM" == "DESTROY" ]] || { echo "::error::Type DESTROY in 'confirm' to destroy $CLOUD/$NAME."; exit 1; }
+          [[ "$NAME" =~ ^[a-z][a-z0-9-]{1,30}$ ]] || { echo "::error::'$NAME' is not a valid deployment name."; exit 1; }
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cloud login and Terraform
+        uses: ./.github/actions/setup
+        with:
+          cloud: ${{ inputs.cloud }}
+          aws-region: ${{ vars.TF_STATE_REGION || 'eu-west-2' }}
+          terraform-version: ${{ vars.TERRAFORM_VERSION || '1.x' }}
+          aws-role-arn: ${{ secrets.AWS_ROLE_ARN }}
+          aws-role-duration: ${{ vars.AWS_ROLE_DURATION || '7200' }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          gcp-workload-identity-provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          gcp-service-account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          gcp-project-id: ${{ vars.GCP_PROJECT_ID }}
+
+      - name: Load the deployment's variables
+        id: load
+        run: |
+          rc=0; scripts/ci/state.sh get "$CLOUD" "$NAME" terraform.tfvars.json "$CLOUD/terraform.tfvars.json" || rc=$?
+          if [[ $rc -eq 3 ]]; then
+            echo "::notice::No deployment '$NAME' on $CLOUD (fortiaigate/$CLOUD/$NAME/terraform.tfvars.json): nothing to destroy."
+            echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          [[ $rc -eq 0 ]] || exit $rc
+          echo "found=true" >> "$GITHUB_OUTPUT"
+          jq . "$CLOUD/terraform.tfvars.json"
+          read -r version tag < <(scripts/ci/release.sh) || true
+          [[ -n "${tag:-}" ]] || { echo "::error::No FortiAIGate build found in modules/release."; exit 1; }
+          src="${CHART_SOURCE//\{build_tag\}/$tag}"; src="${src//\{version\}/$version}"
+          echo "chart_source=$src" >> "$GITHUB_OUTPUT"
+          # The paths of this runner, whatever the deploy's runner used. Older
+          # records may still carry faig_version and license_dir: dropped; and
+          # a size option name (min, hopper, ...): turned into its instance type.
+          jq --arg c "$CHART_DIR" --arg cloud "$CLOUD" '
+            {aws: {min: "g7e.2xlarge", default: "g7e.4xlarge", hopper: "p5.4xlarge", "dev-l4": "g6.4xlarge"},
+             azure: {min: "Standard_NC40ads_H100_v5"},
+             gcp: {min: "g4-standard-48", hopper: "a3-highgpu-1g", "dev-l4": "g2-standard-16"}}[$cloud] as $old
+            | .chart_dir = $c | del(.faig_version, .license_dir)
+            | if .size and $old[.size] then .size = $old[.size] else . end' \
+            "$CLOUD/terraform.tfvars.json" > tfvars.tmp && mv tfvars.tmp "$CLOUD/terraform.tfvars.json"
+
+      - name: Fetch the FortiAIGate chart
+        if: steps.load.outputs.found == 'true'
+        env:
+          SRC: ${{ steps.load.outputs.chart_source }}
+        run: scripts/ci/fetch-chart.sh "$SRC" "$CHART_DIR"
+
+      - name: Terraform destroy
+        if: steps.load.outputs.found == 'true'
+        run: |
+          scripts/ci/state.sh backend "$CLOUD" "$NAME" "$CLOUD"
+          terraform -chdir="$CLOUD" init -input=false
+          ./faig-tf.sh "$CLOUD" destroy -auto-approve -input=false
+          scripts/ci/record.sh delete "$CLOUD" "$NAME"
+
+      - name: Summary
+        if: always()
+        env:
+          FOUND: ${{ steps.load.outputs.found }}
+          STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "## Destroy FortiAIGate on ${CLOUD}: ${NAME}"
+            echo
+            if [[ "$FOUND" == false ]]; then
+              echo "No such deployment: nothing to destroy."
+            elif [[ "$STATUS" == success ]]; then
+              echo "Destroyed. A licence used by it stays *In Use* for about 2 hours, until FortiGuard frees it."
+            else
+              echo "**The destroy failed.** Its record is kept, so the TTL Reaper retries after 90 minutes; or re-run this workflow."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

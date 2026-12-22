@@ -1,0 +1,65 @@
+name: "Deploy FortiAIGate: Azure (AKS)"
+run-name: "Deploy FortiAIGate as ${{ inputs.name }} on Azure ${{ inputs.location }} (${{ inputs.size }}, TTL ${{ inputs.ttl }})"
+
+# The form for Azure. Credentials and settings come from the GitHub
+# environment "azure" (README, "Deploy with GitHub Actions"); _deploy.yml does
+# the work.
+
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: "Deployment name (resource group rg-<name>, AKS cluster): a-z, 0-9, '-'. An existing name is updated and its TTL restarts"
+        type: string
+        required: true
+        default: "faig-azure"
+      location:
+        description: "Azure location name, e.g. westeurope, swedencentral, eastus. The plan checks that it offers the VM size to your subscription; you need quota for its family (default quota is 0)"
+        type: string
+        required: true
+        default: westeurope
+      size:
+        description: "GPU VM size with one GPU: Standard_NC40ads_H100_v5 (H100 NVL, 40 vCPU quota)"
+        type: string
+        required: true
+        default: Standard_NC40ads_H100_v5
+      ttl:
+        description: "Destroy automatically after (hours), or keep it until you destroy it"
+        type: choice
+        options: ["1", "2", "3", "4", "5", "6", "7", "8", "indefinite"]
+        default: "4"
+      ingress_allowed_cidrs:
+        description: "Who may reach the GUI and API (comma-separated CIDRs)"
+        type: string
+        default: "0.0.0.0/0"
+      image_registry:
+        description: "ACR with the images, e.g. <name>.azurecr.io. Empty = IMAGE_REGISTRY variable of the environment (with IMAGE_REGISTRY_ID for AcrPull)"
+        type: string
+        default: ""
+      plan_only:
+        description: "Only show the Terraform plan"
+        type: boolean
+        default: false
+      destroy_on_failure:
+        description: "If the apply of a NEW deployment fails, destroy what it created"
+        type: boolean
+        default: true
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    uses: ./.github/workflows/_deploy.yml
+    with:
+      cloud: azure
+      name: ${{ inputs.name }}
+      location: ${{ inputs.location }}
+      size: ${{ inputs.size }}
+      ttl: ${{ inputs.ttl }}
+      ingress_allowed_cidrs: ${{ inputs.ingress_allowed_cidrs }}
+      image_registry: ${{ inputs.image_registry }}
+      plan_only: ${{ inputs.plan_only }}
+      destroy_on_failure: ${{ inputs.destroy_on_failure }}
+    secrets: inherit

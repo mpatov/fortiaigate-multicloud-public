@@ -1,0 +1,64 @@
+name: "Deploy FortiAIGate: AWS (EKS)"
+run-name: "Deploy FortiAIGate as ${{ inputs.name }} on AWS ${{ inputs.region }} (${{ inputs.size }}, TTL ${{ inputs.ttl }})"
+
+# The form for AWS. Credentials and settings come from the GitHub environment
+# "aws" (README, "Deploy with GitHub Actions"); _deploy.yml does the work.
+
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: "Deployment name (EKS cluster, VPC, tags): a-z, 0-9, '-'. An existing name is updated and its TTL restarts"
+        type: string
+        required: true
+        default: "faig-aws"
+      region:
+        description: "AWS region code, e.g. eu-west-2, eu-central-1, us-east-1. The plan checks that it offers the instance type"
+        type: string
+        required: true
+        default: eu-west-2
+      size:
+        description: "GPU instance type with one GPU: g7e.2xlarge or g7e.4xlarge (RTX PRO 6000), p5.4xlarge (H100), g6.4xlarge (L4, not supported, demo). The plan checks GPU count and memory"
+        type: string
+        required: true
+        default: g7e.2xlarge
+      ttl:
+        description: "Destroy automatically after (hours), or keep it until you destroy it"
+        type: choice
+        options: ["1", "2", "3", "4", "5", "6", "7", "8", "indefinite"]
+        default: "4"
+      ingress_allowed_cidrs:
+        description: "Who may reach the GUI and API (comma-separated CIDRs)"
+        type: string
+        default: "0.0.0.0/0"
+      image_registry:
+        description: "Registry with the images, e.g. <account>.dkr.ecr.eu-west-2.amazonaws.com. Empty = IMAGE_REGISTRY variable of the environment"
+        type: string
+        default: ""
+      plan_only:
+        description: "Only show the Terraform plan"
+        type: boolean
+        default: false
+      destroy_on_failure:
+        description: "If the apply of a NEW deployment fails, destroy what it created"
+        type: boolean
+        default: true
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    uses: ./.github/workflows/_deploy.yml
+    with:
+      cloud: aws
+      name: ${{ inputs.name }}
+      location: ${{ inputs.region }}
+      size: ${{ inputs.size }}
+      ttl: ${{ inputs.ttl }}
+      ingress_allowed_cidrs: ${{ inputs.ingress_allowed_cidrs }}
+      image_registry: ${{ inputs.image_registry }}
+      plan_only: ${{ inputs.plan_only }}
+      destroy_on_failure: ${{ inputs.destroy_on_failure }}
+    secrets: inherit

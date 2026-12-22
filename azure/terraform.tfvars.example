@@ -1,0 +1,17 @@
+# cp terraform.tfvars.example terraform.tfvars, then: ../faig-tf.sh azure init && ../faig-tf.sh azure apply
+subscription_id = "00000000-0000-0000-0000-000000000000"
+name            = "faig-tf"
+location        = "westeurope" # GPU quota: NCadsH100v5 family, 40 vCPUs -- default is 0
+size            = "Standard_NC40ads_H100_v5" # the one GPU VM size on Azure (H100 NVL)
+chart_dir = "/path/to/faig/8.0.2/chart" # extracted chart, Chart.yaml inside
+
+# gpu_zones = ["1"]
+
+# Images: either reuse an ACR that already has them (grant AcrPull to the kubelet identity) ...
+# image_registry = "<name>.azurecr.io"
+# image_registry_id = "/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.ContainerRegistry/registries/<name>"  # grants AcrPull
+# ... or let Terraform create an ACR and push the TARs (skopeo, ~45 GiB):
+# image_tar_dir  = "/path/to/faig/8.0.2"
+
+# ingress_allowed_cidrs = ["203.0.113.0/24"]
+# api_allowed_cidrs     = ["203.0.113.0/24"]

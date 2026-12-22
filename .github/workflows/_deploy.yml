@@ -1,0 +1,244 @@
+name: "Deploy FortiAIGate (reusable)"
+
+# Called by deploy-aws.yml, deploy-azure.yml and deploy-gcp.yml: they hold the
+# cloud-specific form, this file does the work. The job runs in the GitHub
+# environment named after the cloud (aws, azure, gcp), which holds its
+# credentials and settings (README, "Deploy with GitHub Actions").
+#
+#   plan -> record the deployment and its TTL -> apply -> GUI URL
+#
+# State and records live in the cloud: fortiaigate/<cloud>/<name>/ in the
+# environment's state bucket/container (scripts/ci/state.sh). Re-running with
+# the same name updates that deployment and restarts its TTL.
+
+on:
+  workflow_call:
+    inputs:
+      cloud: { type: string, required: true }
+      name: { type: string, required: true }
+      location: { type: string, required: true, description: "AWS region, Azure location or GCP zone" }
+      size: { type: string, required: true }
+      ttl: { type: string, required: true, description: "1-8 (hours) or indefinite" }
+      ingress_allowed_cidrs: { type: string, required: false, default: "" }
+      image_registry: { type: string, required: false, default: "" }
+      plan_only: { type: boolean, required: false, default: false }
+      destroy_on_failure: { type: boolean, required: false, default: true }
+    outputs:
+      url:
+        description: "FortiAIGate GUI"
+        value: ${{ jobs.deploy.outputs.url }}
+
+jobs:
+  deploy:
+    name: ${{ inputs.cloud }} / ${{ inputs.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment:
+      name: ${{ inputs.cloud }}
+      url: ${{ steps.apply.outputs.url }}
+    permissions:
+      id-token: write
+      contents: read
+    # One run at a time per deployment, deploy and destroy alike.
+    concurrency:
+      group: faig-${{ inputs.cloud }}-${{ inputs.name }}
+      cancel-in-progress: false
+    outputs:
+      url: ${{ steps.apply.outputs.url }}
+    env:
+      CLOUD: ${{ inputs.cloud }}
+      NAME: ${{ inputs.name }}
+      LOCATION: ${{ inputs.location }}
+      SIZE: ${{ inputs.size }}
+      TTL: ${{ inputs.ttl }}
+      INGRESS_ALLOWED_CIDRS: ${{ inputs.ingress_allowed_cidrs }}
+      IMAGE_REGISTRY: ${{ inputs.image_registry || vars.IMAGE_REGISTRY }}
+      IMAGE_REGISTRY_ID: ${{ vars.IMAGE_REGISTRY_ID }}
+      CHART_SOURCE: ${{ secrets.CHART_SOURCE || vars.CHART_SOURCE }}
+      CHART_DIR: ${{ github.workspace }}/.chart
+      TF_VAR_chart_dir: ${{ github.workspace }}/.chart
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      TF_STATE_REGION: ${{ vars.TF_STATE_REGION }}
+      TF_STATE_RESOURCE_GROUP: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+      TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+      TF_STATE_CONTAINER: ${{ vars.TF_STATE_CONTAINER }}
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      # azurerm provider and backend
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      ARM_USE_OIDC: "true"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check inputs
+        id: check
+        run: |
+          fail() { echo "::error title=Invalid input::$*"; exit 1; }
+          [[ "$NAME" =~ ^[a-z][a-z0-9-]{1,30}$ ]] \
+            || fail "name '$NAME': lowercase letters, digits and '-', 2-31 characters, starting with a letter."
+          # Region and instance type are free text: drop stray spaces, check
+          # the format here, and leave it to the plan to check with the cloud
+          # that the region offers the type.
+          LOCATION="${LOCATION//[[:space:]]/}"; SIZE="${SIZE//[[:space:]]/}"
+          case "$CLOUD" in
+            aws)   [[ "$LOCATION" =~ ^[a-z]{2}(-gov)?-[a-z]+-[0-9]+$ ]] || fail "region '$LOCATION': an AWS region code, e.g. eu-west-2." ;;
+            azure) [[ "$LOCATION" =~ ^[a-z]+[a-z0-9]*$ ]] || fail "location '$LOCATION': an Azure location name, e.g. westeurope." ;;
+            gcp)   [[ "$LOCATION" =~ ^[a-z]+-[a-z]+[0-9]+-[a-z]$ ]] || fail "zone '$LOCATION': a GCP zone, e.g. europe-west4-a." ;;
+          esac
+          [[ "$SIZE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail "size '$SIZE': a GPU instance type, e.g. g7e.2xlarge."
+          { echo "LOCATION=$LOCATION"; echo "SIZE=$SIZE"; } >> "$GITHUB_ENV"
+          # The FortiAIGate build: modules/release is the one place it is set.
+          read -r FAIG_VERSION build_tag < <(scripts/ci/release.sh) || true
+          [[ -n "${build_tag:-}" ]] || fail "No FortiAIGate build found in modules/release."
+          echo "FAIG_VERSION=$FAIG_VERSION" >> "$GITHUB_ENV"
+          case "$TTL" in
+            indefinite) ttl_hours=0 ;;
+            [1-8])      ttl_hours="$TTL" ;;
+            *)          fail "ttl '$TTL': 1 to 8 (hours) or indefinite." ;;
+          esac
+          [[ -n "$CHART_SOURCE" ]] \
+            || fail "Set CHART_SOURCE (variable or secret of the '$CLOUD' environment): where the charts are, e.g. s3://bucket/fortiaigate/chart/{build_tag}/"
+          [[ -n "$IMAGE_REGISTRY" ]] \
+            || fail "Set image_registry, or the IMAGE_REGISTRY variable of the '$CLOUD' environment: a registry that already holds the $build_tag images (push them once with scripts/push-images.sh)."
+          # {build_tag} and {version} in CHART_SOURCE pick the chart of the version.
+          src="${CHART_SOURCE//\{build_tag\}/$build_tag}"; src="${src//\{version\}/$FAIG_VERSION}"
+          echo "build_tag=$build_tag" >> "$GITHUB_OUTPUT"
+          echo "chart_source=$src" >> "$GITHUB_OUTPUT"
+          region="$LOCATION"; [[ "$CLOUD" == gcp ]] && region="${LOCATION%-*}"
+          echo "ttl_hours=$ttl_hours" >> "$GITHUB_OUTPUT"
+          echo "region=$region" >> "$GITHUB_OUTPUT"
+
+      - name: Cloud login and Terraform
+        uses: ./.github/actions/setup
+        with: &setup
+          cloud: ${{ inputs.cloud }}
+          aws-region: ${{ inputs.cloud == 'aws' && steps.check.outputs.region || 'eu-west-2' }}
+          terraform-version: ${{ vars.TERRAFORM_VERSION || '1.x' }}
+          aws-role-arn: ${{ secrets.AWS_ROLE_ARN }}
+          aws-role-duration: ${{ vars.AWS_ROLE_DURATION || '7200' }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          gcp-workload-identity-provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          gcp-service-account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          gcp-project-id: ${{ vars.GCP_PROJECT_ID }}
+
+      - name: Check the images in the registry
+        env:
+          BUILD_TAG: ${{ steps.check.outputs.build_tag }}
+        run: scripts/ci/check-images.sh "$IMAGE_REGISTRY" "$BUILD_TAG"
+
+      - name: Fetch the FortiAIGate chart
+        env:
+          SRC: ${{ steps.check.outputs.chart_source }}
+        run: scripts/ci/fetch-chart.sh "$SRC" "$CHART_DIR"
+
+      - name: Terraform init
+        run: |
+          scripts/ci/tfvars.sh > "$CLOUD/terraform.tfvars.json"
+          echo "terraform.tfvars.json:"; jq . "$CLOUD/terraform.tfvars.json"
+          scripts/ci/state.sh backend "$CLOUD" "$NAME" "$CLOUD"
+          terraform -chdir="$CLOUD" init -input=false
+
+      - name: Terraform plan
+        id: plan
+        run: |
+          # A deployment that already has resources is updated, never rolled back.
+          existing=$(terraform -chdir="$CLOUD" state list 2>/dev/null | wc -l)
+          echo "existing=$([[ $existing -gt 0 ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          ./faig-tf.sh "$CLOUD" plan -input=false -out=tfplan
+
+      - name: Record the deployment and its TTL
+        if: ${{ !inputs.plan_only }}
+        env:
+          BUILD_TAG: ${{ steps.check.outputs.build_tag }}
+        run: scripts/ci/record.sh start "$CLOUD" "$NAME" "${{ steps.check.outputs.ttl_hours }}"
+
+      - name: Terraform apply
+        id: apply
+        if: ${{ !inputs.plan_only }}
+        run: |
+          ./faig-tf.sh "$CLOUD" apply -input=false tfplan 2>&1 | tee "$RUNNER_TEMP/apply.log"
+          url=$(sed -nE 's#^FortiAIGate GUI: (https://[^ ]+/ui)$#\1#p' "$RUNNER_TEMP/apply.log" | tail -1)
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          scripts/ci/record.sh ready "$CLOUD" "$NAME" "$url"
+
+      # A long apply can outlive a 1-hour OIDC session: log in again first.
+      - name: Cloud login for the rollback
+        if: failure() && steps.apply.outcome == 'failure' && inputs.destroy_on_failure && steps.plan.outputs.existing == 'false'
+        uses: ./.github/actions/setup
+        with: *setup
+
+      - name: Roll back (destroy what this run created)
+        if: failure() && steps.apply.outcome == 'failure' && inputs.destroy_on_failure && steps.plan.outputs.existing == 'false'
+        run: |
+          ./faig-tf.sh "$CLOUD" destroy -auto-approve -input=false
+          scripts/ci/record.sh delete "$CLOUD" "$NAME"
+
+      - name: Keep the failed deployment
+        if: failure() && steps.apply.outcome == 'failure' && (!inputs.destroy_on_failure || steps.plan.outputs.existing == 'true')
+        run: scripts/ci/record.sh failed "$CLOUD" "$NAME"
+
+      - name: Summary
+        if: always()
+        env:
+          TTL_HOURS: ${{ steps.check.outputs.ttl_hours }}
+          URL: ${{ steps.apply.outputs.url }}
+          BUILD_TAG: ${{ steps.check.outputs.build_tag }}
+          STATUS: ${{ job.status }}
+          PLAN_ONLY: ${{ inputs.plan_only }}
+          EXISTING: ${{ steps.plan.outputs.existing }}
+          DESTROY_ON_FAILURE: ${{ inputs.destroy_on_failure }}
+        run: |
+          if [[ -z "$TTL_HOURS" ]]; then
+            ttl="-"
+          elif [[ "$TTL_HOURS" == 0 ]]; then
+            ttl="indefinite: destroy it yourself (Destroy FortiAIGate workflow)"
+          elif [[ "$PLAN_ONLY" == true ]]; then
+            ttl="$TTL_HOURS h"
+          else
+            ttl="$TTL_HOURS h: the TTL Reaper destroys it after $(date -u -d "+${TTL_HOURS} hours" '+%Y-%m-%d %H:%M UTC') (checks every 30 min)"
+          fi
+          {
+            echo "## FortiAIGate on ${CLOUD}: ${NAME}"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Result | $([[ "$PLAN_ONLY" == true ]] && echo "plan only" || echo "$STATUS") |"
+            echo "| Location | \`$LOCATION\` |"
+            echo "| Size | \`$SIZE\` |"
+            echo "| Version | FortiAIGate $FAIG_VERSION (\`$BUILD_TAG\`) |"
+            echo "| Images | \`$IMAGE_REGISTRY\` |"
+            echo "| TTL | $ttl |"
+            [[ -n "$URL" ]] && echo "| GUI | $URL |"
+            echo
+            if [[ "$STATUS" == success && "$PLAN_ONLY" != true ]]; then
+              echo "### Next: open the GUI link above"
+              echo
+              echo "1. The first visit creates the **admin account**; afterwards you log in with its e-mail address."
+              echo "2. **Upload the licence** on the License page (one per GPU card). Until it is *Active*, traffic is not scanned."
+              echo "3. Add your LLM providers, guardrails, policies and virtual keys. Clients call \`https://<GUI host>/ai/openai/v1/chat/completions\`."
+              echo
+              echo "The GPU engines need up to ~30 minutes on a fresh GPU node (image pull, engine build) before DLP and the Natural Language detectors work."
+              echo
+              echo "### Certificate"
+              echo
+              echo "The GUI and API use HTTPS with a **self-signed** certificate made for this deployment: the connection is encrypted, but browsers warn. Clients trust it by saving the PEM below as \`faig.pem\`, e.g. \`curl --cacert faig.pem\`, \`SSL_CERT_FILE\` (Python), \`NODE_EXTRA_CA_CERTS\` (Node.js)."
+              echo
+              echo '```'
+              terraform -chdir="$CLOUD" output -raw tls_certificate 2>/dev/null || echo "(terraform -chdir=$CLOUD output -raw tls_certificate)"
+              echo '```'
+            elif [[ "$STATUS" != success && "$PLAN_ONLY" != true ]]; then
+              if [[ "$EXISTING" == false && "$DESTROY_ON_FAILURE" == true ]]; then
+                echo "The apply failed; this run destroyed what it had created (see the Roll back step)."
+              else
+                echo "The apply failed; the resources were kept. Destroy them with the **Destroy FortiAIGate** workflow (cloud \`$CLOUD\`, name \`$NAME\`), or let the TTL run out."
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

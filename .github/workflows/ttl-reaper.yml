@@ -1,0 +1,93 @@
+name: "TTL Reaper"
+
+# Every 30 minutes: for each cloud, read the deployment records
+# (fortiaigate/<cloud>/*/deployment.json) and start "Destroy FortiAIGate" for
+# every deployment whose TTL (1-8 h, chosen at deploy) has run out.
+# Deployments with TTL "indefinite" are listed but never destroyed.
+#
+# Scheduled runs can start some minutes late, so a deployment lives up to
+# about 30-45 minutes beyond its TTL. To check less or more often, change the
+# cron below. The run's summary lists every deployment and its time left.
+
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only report, destroy nothing"
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  clouds:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - id: list
+        env:
+          CLOUDS: ${{ vars.FAIG_CLOUDS || 'aws,azure,gcp' }}
+        run: |
+          echo "list=$(jq -cn --arg c "$CLOUDS" '$c | split(",") | map(gsub("\\s"; "")) | map(select(. != ""))')" >> "$GITHUB_OUTPUT"
+
+  reap:
+    needs: clouds
+    name: ${{ matrix.cloud }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        cloud: ${{ fromJSON(needs.clouds.outputs.list) }}
+    environment:
+      name: ${{ matrix.cloud }}
+      deployment: false
+    permissions:
+      id-token: write
+      contents: read
+      actions: write
+    env:
+      CLOUD: ${{ matrix.cloud }}
+      DRY_RUN: ${{ inputs.dry_run || false }}
+      GH_TOKEN: ${{ github.token }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      TF_STATE_REGION: ${{ vars.TF_STATE_REGION }}
+      TF_STATE_RESOURCE_GROUP: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+      TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+      TF_STATE_CONTAINER: ${{ vars.TF_STATE_CONTAINER }}
+    steps:
+      - name: Is this cloud set up?
+        id: cfg
+        run: |
+          if [[ -n "$TF_STATE_BUCKET$TF_STATE_STORAGE_ACCOUNT" ]]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Environment '$CLOUD' has no state store (TF_STATE_BUCKET / TF_STATE_STORAGE_ACCOUNT): skipped. Set the FAIG_CLOUDS variable to the clouds you use."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout
+        if: steps.cfg.outputs.ok == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cloud login
+        if: steps.cfg.outputs.ok == 'true'
+        uses: ./.github/actions/setup
+        with:
+          cloud: ${{ matrix.cloud }}
+          terraform: "false"
+          aws-region: ${{ vars.TF_STATE_REGION || 'eu-west-2' }}
+          aws-role-arn: ${{ secrets.AWS_ROLE_ARN }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          gcp-workload-identity-provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          gcp-service-account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          gcp-project-id: ${{ vars.GCP_PROJECT_ID }}
+
+      - name: Destroy expired deployments
+        if: steps.cfg.outputs.ok == 'true'
+        run: scripts/ci/reaper.sh "$CLOUD"

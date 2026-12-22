@@ -1,0 +1,15 @@
+# cp terraform.tfvars.example terraform.tfvars, then: ../faig-tf.sh gcp init && ../faig-tf.sh gcp apply
+project_id = "my-project"
+name       = "faig-tf"
+region     = "europe-west4"
+zone       = "europe-west4-a" # must offer the GPU machine type (checked at plan); needs GPU quota
+size       = "g4-standard-48" # GPU machine type, one GPU: g4-standard-48, a3-highgpu-1g, g2-standard-* (demo)   (../faig-tf.sh gcp sizes)
+chart_dir = "/path/to/faig/8.0.2/chart" # extracted chart, Chart.yaml inside
+
+# Images: either reuse an Artifact Registry repo that already has them ...
+# image_registry = "europe-west4-docker.pkg.dev/my-project/fortiaigate-images"
+# ... or let Terraform create one and push the TARs (skopeo, ~45 GiB):
+# image_tar_dir  = "/path/to/faig/8.0.2"
+
+# ingress_allowed_cidrs = ["203.0.113.0/24"]
+# api_allowed_cidrs     = ["203.0.113.0/24"]

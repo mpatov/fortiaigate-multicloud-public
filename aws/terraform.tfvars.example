@@ -1,0 +1,14 @@
+# cp terraform.tfvars.example terraform.tfvars, then: ../faig-tf.sh aws init && ../faig-tf.sh aws apply
+name      = "faig-tf"
+region    = "eu-west-2"
+size      = "g7e.2xlarge" # GPU instance type, one GPU: g7e.*, p5.4xlarge, g6.* (demo)   (../faig-tf.sh aws sizes)
+chart_dir = "/path/to/faig/8.0.2/chart" # extracted chart, Chart.yaml inside
+
+# Images: either reuse a registry that already has them ...
+# image_registry = "<account>.dkr.ecr.eu-west-2.amazonaws.com"
+# ... or let Terraform create ECR repositories and push the TARs (skopeo, ~45 GiB):
+# image_tar_dir  = "/path/to/faig/8.0.2"
+
+# Restrict access (recommended):
+# ingress_allowed_cidrs = ["203.0.113.0/24"]
+# api_allowed_cidrs     = ["203.0.113.0/24"]

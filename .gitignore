@@ -1,0 +1,11 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+*.tfvars.json
+*_override.tf
+tfplan
+.chart/
+__pycache__/
