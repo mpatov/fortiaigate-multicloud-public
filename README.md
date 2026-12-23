@@ -50,7 +50,7 @@ Every deployment has one GPU node and two CPU nodes. GitHub Actions logs in to t
 
 ## Step-by-step guide
 
-On a Mac: `brew install awscli gh jq skopeo`, then sign in with `aws login` (AWS CLI 2.32 or later) and `gh auth login`. In the commands, replace every `<…>`, brackets included.
+On a Mac: `brew install awscli gh jq skopeo`, then sign in with `aws login` (AWS CLI 2.32 or later) and `gh auth login`. In the commands, replace every `<…>`, brackets included. For Azure, also `brew install azure-cli` and `az login`; for GCP, `brew install --cask gcloud-cli` and `gcloud auth login`.
 
 ### Step 1. Download FortiAIGate from FortiCloud
 
@@ -88,13 +88,14 @@ scripts/push-images.sh aws ~/faig/8.0.2 V8.0.2-build0055 $REGISTRY eu-west-2
 <summary><b>Azure</b>: Azure Container Registry</summary>
 
 ```bash
+for p in Microsoft.Compute Microsoft.ContainerService Microsoft.ContainerRegistry Microsoft.Storage Microsoft.Network; do az provider register --namespace $p; done
 az group create --name rg-fortiaigate-shared --location westeurope
 az acr create --name <acrname> --resource-group rg-fortiaigate-shared --sku Standard
 scripts/push-images.sh azure ~/faig/8.0.2 V8.0.2-build0055 <acrname>.azurecr.io
 az acr show --name <acrname> --query id -o tsv
 ```
 
-The last command prints the registry's resource ID, the value for `IMAGE_REGISTRY_ID`.
+The first line turns on the services the deployment uses, once per subscription. It is free. The last command prints the registry's resource ID, the value for `IMAGE_REGISTRY_ID`.
 
 </details>
 
@@ -102,9 +103,12 @@ The last command prints the registry's resource ID, the value for `IMAGE_REGISTR
 <summary><b>GCP</b>: Artifact Registry</summary>
 
 ```bash
+gcloud services enable compute.googleapis.com artifactregistry.googleapis.com storage.googleapis.com container.googleapis.com
 gcloud artifacts repositories create fortiaigate-images --repository-format=docker --location=europe-west4
 scripts/push-images.sh gcp ~/faig/8.0.2 V8.0.2-build0055 europe-west4-docker.pkg.dev/<project>/fortiaigate-images
 ```
+
+The first line turns on the services the deployment uses, once per project. It is free.
 
 </details>
 
@@ -256,7 +260,9 @@ With `--set-github`, step 4 has done this: check it under **Settings → Environ
 
 Optional in every environment: `TERRAFORM_VERSION` (default `1.x`), `TF_STATE_REGION` (AWS, the state bucket's region; found automatically) and `TF_STATE_CONTAINER` (Azure, default `tfstate`).
 
-**GPU quota:** request it for the region before the first run. Azure and new GCP projects start at 0, and new AWS accounts often do (EC2 quota *Running On-Demand G and VT instances*, or *P instances*). The AWS and Azure plans check the quotas before anything is created. See [GPU instance types](#gpu-instance-types). On Azure, the **Total Regional vCPUs** quota must also cover the whole deployment: 56 vCPUs with the default size (2 × 8 for the CPU nodes, 40 for the GPU node).
+**GPU quota:** request it for the region before the first run, as soon as the services are on: approval can take days. Azure and new GCP projects start at 0, and new AWS accounts often do (EC2 quota *Running On-Demand G and VT instances*, or *P instances*). The AWS and Azure plans check the quotas before anything is created. See [GPU instance types](#gpu-instance-types).
+- **Azure:** in **Quotas → Compute**, request the GPU family (40 vCPUs `NCadsH100v5`) and **Total Regional vCPUs** (56 with the default size: 2 × 8 for the CPU nodes, 40 for the GPU node). Not every subscription can use the H100 in every region: `az vm list-skus --location <region> --size Standard_NC40ads_H100_v5 -o table` lists nothing if yours can't.
+- **GCP:** in **IAM & Admin → Quotas**, filter on `gpu_family:NVIDIA_RTX_PRO_6000`. If only a *(default)* row shows 0 and it isn't adjustable, or an automatic request is denied, open a support case under **Compute Engine → Quotas** for 1 GPU in your region.
 
 **Azure Policy:** the shared volume is an Azure Files NFS share, which needs a storage account with *secure transfer required* off (NFS traffic stays inside the cluster's virtual network). If your organisation enforces that setting by policy, exempt the cluster's node resource group, or the FortiAIGate pods wait for their volume.
 
